@@ -9,7 +9,7 @@ the keyboard detached.
 
 [![CI](https://github.com/GGEZUS/niri-tablet/actions/workflows/ci.yml/badge.svg)](https://github.com/GGEZUS/niri-tablet/actions/workflows/ci.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
-[![niri base](https://img.shields.io/badge/niri-v26.04%20%2B%2020%20patches-blueviolet)](#status--credits)
+[![niri base](https://img.shields.io/badge/niri-v26.04%20%2B%2021%20patches-blueviolet)](#status--credits)
 [![Last commit](https://img.shields.io/github/last-commit/GGEZUS/niri-tablet)](https://github.com/GGEZUS/niri-tablet/commits/main)
 [![Stars](https://img.shields.io/github/stars/GGEZUS/niri-tablet)](https://github.com/GGEZUS/niri-tablet/stargazers)
 
@@ -128,7 +128,7 @@ niri has no native touchscreen gestures (see the upstream
 [discussion](https://github.com/niri-wm/niri/discussions/463)). This repo
 maintains a small patch series on top of a current niri release:
 
-- **`pkg/`** - the Arch PKGBUILD plus the 20 patches (`git am`-able, authorship
+- **`pkg/`** - the Arch PKGBUILD plus the 21 patches (`git am`-able, authorship
   preserved) sitting next to it, as makepkg requires: animated multi-finger
   swipes reusing niri's touchpad gesture pipeline, taps and discrete
   flicks at one finger more than the base count (3 or 4), hold-swipes,
@@ -297,11 +297,12 @@ systemctl --user enable --now niri-rotate.service
 - **`niri-rotate.sh`** - follows the accelerometer via
   [iio-sensor-proxy](https://github.com/hadess/iio-sensor-proxy) and sets
   `niri msg output <name> transform` as the tablet turns; resizes a running
-  keyboard. On 2-in-1s it only rotates in tablet mode: ThinkPad and HP
-  convertibles are detected automatically, `NIRI_ROTATE_TABLET_MODE_SYSFS`
-  points it at another vendor's switch file, and
-  `NIRI_ROTATE_TABLET_MODE_ONLY=no` turns the check off. Only useful with a
-  real accelerometer; check yours with
+  keyboard. On 2-in-1s it only rotates in tablet mode: ThinkPad and HP sysfs
+  switches (or `NIRI_ROTATE_TABLET_MODE_SYSFS`) are probed first, and when no
+  readable sysfs switch is found it falls back to `niri-tablet`'s IPC
+  tablet-mode events (covering any convertible libinput sees, including
+  `intel-hid` devices like Dell Latitude). `NIRI_ROTATE_TABLET_MODE_ONLY=no`
+  turns the check off. Only useful with a real accelerometer; check yours with
   `monitor-sensor` (after starting `iio-sensor-proxy.service`); many touch
   laptops have none, in which case skip it: nothing else depends on it.
 
@@ -329,7 +330,7 @@ niri/      maintainer's dev clone for rebasing (not part of the repo)
 
 ## Status & credits
 
-- Patchset: `v26.04 + 20 patches`, unit-tested (full suite runs in CI).
+- Patchset: `v26.04 + 21 patches`, unit-tested (full suite runs in CI).
 - One design note for anyone hacking on the gesture code: never run a niri
   action from inside a smithay touch-grab callback (seat touch mutex
   deadlock); actions are deferred via `Niri::pending_touch_action`.

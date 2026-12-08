@@ -1,0 +1,188 @@
+From 6ec1c7344c8033568df23e578812912e77cbe9da Mon Sep 17 00:00:00 2001
+From: niri-tablet <niri-tablet@local>
+Date: Tue, 8 Dec 2026 04:34:42 +0100
+Subject: [PATCH] feat(ipc): expose tablet-mode switch state in event stream
+
+---
+ niri-ipc/src/lib.rs   |  7 +++++++
+ niri-ipc/src/state.rs | 31 +++++++++++++++++++++++++++++++
+ src/input/mod.rs      | 13 +++++++++++++
+ src/ipc/client.rs     |  3 +++
+ src/ipc/server.rs     | 30 ++++++++++++++++++++++++++++++
+ 5 files changed, 84 insertions(+)
+
+diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
+index 0aa3cb4..2baf818 100644
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -1669,6 +1669,13 @@ pub enum Event {
+         /// The new state of the overview.
+         is_open: bool,
+     },
++    /// The tablet mode switch state changed.
++    ///
++    /// Only emitted when a tablet-mode switch device is present.
++    TabletModeChanged {
++        /// Whether the device is currently in tablet mode.
++        is_tablet_mode: bool,
++    },
+     /// The configuration was reloaded.
+     ///
+     /// You will always receive this event when connecting to the event stream, indicating the last
+diff --git a/niri-ipc/src/state.rs b/niri-ipc/src/state.rs
+index b603dfc..d733e82 100644
+--- a/niri-ipc/src/state.rs
++++ b/niri-ipc/src/state.rs
+@@ -44,6 +44,9 @@ pub struct EventStreamState {
+     /// State of the overview.
+     pub overview: OverviewState,
+ 
++    /// State of the tablet mode switch.
++    pub tablet_mode: TabletModeState,
++
+     /// State of the config.
+     pub config: ConfigState,
+ 
+@@ -79,6 +82,13 @@ pub struct OverviewState {
+     pub is_open: bool,
+ }
+ 
++/// The tablet mode switch state communicated over the event stream.
++#[derive(Debug, Default)]
++pub struct TabletModeState {
++    /// Whether the device is currently in tablet mode, if a switch device is present.
++    pub is_tablet_mode: Option<bool>,
++}
++
+ /// The config state communicated over the event stream.
+ #[derive(Debug, Default)]
+ pub struct ConfigState {
+@@ -100,6 +110,7 @@ impl EventStreamStatePart for EventStreamState {
+         events.extend(self.windows.replicate());
+         events.extend(self.keyboard_layouts.replicate());
+         events.extend(self.overview.replicate());
++        events.extend(self.tablet_mode.replicate());
+         events.extend(self.config.replicate());
+         events.extend(self.casts.replicate());
+         events
+@@ -110,6 +121,7 @@ impl EventStreamStatePart for EventStreamState {
+         let event = self.windows.apply(event)?;
+         let event = self.keyboard_layouts.apply(event)?;
+         let event = self.overview.apply(event)?;
++        let event = self.tablet_mode.apply(event)?;
+         let event = self.config.apply(event)?;
+         let event = self.casts.apply(event)?;
+         Some(event)
+@@ -280,6 +292,25 @@ impl EventStreamStatePart for OverviewState {
+     }
+ }
+ 
++impl EventStreamStatePart for TabletModeState {
++    fn replicate(&self) -> Vec<Event> {
++        self.is_tablet_mode
++            .map(|is_tablet_mode| Event::TabletModeChanged { is_tablet_mode })
++            .into_iter()
++            .collect()
++    }
++
++    fn apply(&mut self, event: Event) -> Option<Event> {
++        match event {
++            Event::TabletModeChanged { is_tablet_mode } => {
++                self.is_tablet_mode = Some(is_tablet_mode);
++            }
++            event => return Some(event),
++        }
++        None
++    }
++}
++
+ impl EventStreamStatePart for ConfigState {
+     fn replicate(&self) -> Vec<Event> {
+         vec![Event::ConfigLoaded {
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 599ed70..4a74512 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -238,6 +238,10 @@ impl State {
+                     self.niri.touch.insert(device.clone());
+                 }
+ 
++                if device.switch_has_switch(input::event::switch::Switch::TabletMode) == Ok(true) {
++                    self.ipc_tablet_mode_device_added();
++                }
++
+                 apply_libinput_settings(&self.niri.config.borrow().input, device);
+             }
+             InputEvent::DeviceRemoved { device } => {
+@@ -4868,6 +4872,15 @@ impl State {
+             self.set_lid_closed(is_closed);
+         }
+ 
++        if switch == Switch::TabletMode {
++            let is_tablet_mode = evt.state() == SwitchState::On;
++            trace!(
++                "tablet mode switch {}",
++                if is_tablet_mode { "on" } else { "off" }
++            );
++            self.ipc_tablet_mode_changed(is_tablet_mode);
++        }
++
+         let action = {
+             let bindings = &self.niri.config.borrow().switch_events;
+             find_configured_switch_action(bindings, switch, evt.state())
+diff --git a/src/ipc/client.rs b/src/ipc/client.rs
+index 40a58ef..fce1108 100644
+--- a/src/ipc/client.rs
++++ b/src/ipc/client.rs
+@@ -480,6 +480,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
+                     Event::OverviewOpenedOrClosed { is_open: opened } => {
+                         println!("Overview toggled: {opened}");
+                     }
++                    Event::TabletModeChanged { is_tablet_mode } => {
++                        println!("Tablet mode changed: {is_tablet_mode}");
++                    }
+                     Event::ConfigLoaded { failed } => {
+                         let status = if failed {
+                             "with an error"
+diff --git a/src/ipc/server.rs b/src/ipc/server.rs
+index db71da6..28c2973 100644
+--- a/src/ipc/server.rs
++++ b/src/ipc/server.rs
+@@ -942,4 +942,34 @@ impl State {
+         state.apply(event.clone());
+         server.send_event(event);
+     }
++
++    pub fn ipc_tablet_mode_device_added(&mut self) {
++        let Some(server) = &self.niri.ipc_server else {
++            return;
++        };
++        let mut state = server.event_stream_state.borrow_mut();
++        if state.tablet_mode.is_tablet_mode.is_some() {
++            return;
++        }
++
++        let event = Event::TabletModeChanged {
++            is_tablet_mode: false,
++        };
++        state.apply(event.clone());
++        server.send_event(event);
++    }
++
++    pub fn ipc_tablet_mode_changed(&mut self, is_tablet_mode: bool) {
++        let Some(server) = &self.niri.ipc_server else {
++            return;
++        };
++        let mut state = server.event_stream_state.borrow_mut();
++        if state.tablet_mode.is_tablet_mode == Some(is_tablet_mode) {
++            return;
++        }
++
++        let event = Event::TabletModeChanged { is_tablet_mode };
++        state.apply(event.clone());
++        server.send_event(event);
++    }
+ }
+-- 
+2.56.1
+

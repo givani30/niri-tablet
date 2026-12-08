@@ -5,14 +5,22 @@
 # On 2-in-1s, rotation is additionally gated on the tablet-mode switch:
 # nothing rotates while the device is in laptop mode, folding back returns
 # the output to the normal orientation, and opening it up again catches up
-# to the current angle. See TABLET_MODE_ONLY / TABLET_MODE_SYSFS below;
-# environment overrides: NIRI_ROTATE_OUTPUT, NIRI_ROTATE_TABLET_MODE_ONLY,
-# NIRI_ROTATE_TABLET_MODE_SYSFS.
+# to the current angle. Vendor sysfs files are probed first; when none is
+# readable, niri-tablet's IPC (`niri msg event-stream`) is used instead.
+# Environment overrides: NIRI_ROTATE_OUTPUT, NIRI_ROTATE_TABLET_MODE_ONLY,
+# NIRI_ROTATE_TABLET_MODE_SYSFS, NIRI_ROTATE_RESIZE_OSK.
 
 OUTPUT="${NIRI_ROTATE_OUTPUT:-eDP-1}"
 
-# auto (default): gate only when a tablet-mode switch is found; yes: insist
-# on the gate (warn and rotate always if none is readable); no: never gate.
+# Keep the session-provided socket; a stale newer socket may belong to another session.
+if [ -z "${NIRI_SOCKET:-}" ]; then
+    SOCKETS=$(ls -t "/run/user/$(id -u)"/niri.wayland-*.sock 2>/dev/null | head -1)
+    [ -n "$SOCKETS" ] && export NIRI_SOCKET="$SOCKETS"
+fi
+
+# auto (default): gate when a tablet-mode switch is found (sysfs or niri IPC);
+# yes: insist on the gate (warn if no sysfs switch and wait for IPC);
+# no: never gate.
 TABLET_MODE_ONLY="${NIRI_ROTATE_TABLET_MODE_ONLY:-auto}"
 # A file printing 0 in laptop mode, 1 in tablet mode. Probed from known
 # vendors when empty; set it for devices the probe does not cover.
@@ -38,20 +46,21 @@ if [ "$TABLET_MODE_ONLY" != no ]; then
     if tablet_state; then
         TABLET_MODE=$TABLET_NOW
     elif [ "$TABLET_MODE_ONLY" = yes ]; then
-        echo "niri-rotate: TABLET_MODE_ONLY=yes but no tablet-mode switch found; rotating always" >&2
+        echo "niri-rotate: TABLET_MODE_ONLY=yes but no sysfs tablet-mode switch found; waiting for IPC or rotating always" >&2
     fi
 fi
 GATE=0
-[ -n "$TABLET_MODE" ] && GATE=1
+[ -n "${TABLET_MODE:-}" ] && GATE=1
 
-# Resolve the running niri instance's IPC socket (newest first).
-SOCKETS=$(ls -t "/run/user/$(id -u)"/niri.wayland-*.sock 2>/dev/null | head -1)
-[ -n "$SOCKETS" ] && export NIRI_SOCKET="$SOCKETS"
+IPC_SYNC=done
+if [ "$GATE" != 1 ] && [ "$TABLET_MODE_ONLY" != no ]; then
+    IPC_SYNC=pending
+fi
 
 ORIENT=normal
 
 apply_orientation() {
-    case "$ORIENT" in
+    case "$1" in
         bottom-up) niri msg output "$OUTPUT" transform 180 ;;
         right-up)  niri msg output "$OUTPUT" transform 270 ;;
         left-up)   niri msg output "$OUTPUT" transform 90 ;;
@@ -59,10 +68,12 @@ apply_orientation() {
     esac
 
     # Resize the on-screen keyboard for the new orientation (if it's up).
-    "$HOME/.local/bin/niri-osk.sh" resize
+    if [ "${NIRI_ROTATE_RESIZE_OSK:-yes}" = yes ] && [ -x "$HOME/.local/bin/niri-osk.sh" ]; then
+        "$HOME/.local/bin/niri-osk.sh" resize
+    fi
 }
 
-# Poll the tablet-mode switch and echo "tablet-mode 0|1" on every change.
+# Poll the sysfs tablet-mode switch and echo "tablet-mode 0|1" on every change.
 tablet_watch() {
     last=$TABLET_MODE
     while :; do
@@ -75,10 +86,17 @@ tablet_watch() {
     done
 }
 
+ipc_watch() {
+    niri msg event-stream 2>/dev/null
+    printf 'ipc-eof\n'
+}
+
 {
     monitor-sensor 2>/dev/null &
     if [ "$GATE" = 1 ]; then
         tablet_watch &
+    elif [ "$IPC_SYNC" = pending ]; then
+        ipc_watch &
     fi
     wait
 } | while read -r line; do
@@ -97,17 +115,42 @@ tablet_watch() {
             ORIENT=left-up ;;
         *"tablet-mode 0"*|*"tablet-mode 1"*)
             SW=${line#*tablet-mode } ;;
+        "Tablet mode changed: false")
+            SW=0 ;;
+        "Tablet mode changed: true")
+            SW=1 ;;
+        "Config loaded "*)
+            if [ "$IPC_SYNC" = pending ]; then
+                IPC_SYNC=done
+                if [ "$GATE" != 1 ] || [ "$TABLET_MODE" = 1 ]; then
+                    apply_orientation "$ORIENT"
+                else
+                    apply_orientation normal
+                fi
+            fi
+            continue ;;
+        "ipc-eof")
+            exit 1 ;;
         *)
             continue ;;
     esac
 
     if [ -n "$SW" ]; then
-        # The watcher echoes the current state once at startup: no-op then.
-        [ "$SW" = "$TABLET_MODE" ] && continue
-        TABLET_MODE=$SW
-        [ "$SW" = 0 ] && ORIENT=normal    # the clamshell sits landscape
-        apply_orientation
-    elif [ "$GATE" != 1 ] || [ "$TABLET_MODE" = 1 ]; then
-        apply_orientation
+        if [ -z "${TABLET_MODE:-}" ]; then
+            GATE=1
+            TABLET_MODE=$SW
+        elif [ "$SW" = "$TABLET_MODE" ]; then
+            continue
+        else
+            TABLET_MODE=$SW
+        fi
+        [ "$IPC_SYNC" = pending ] && continue
+        if [ "$SW" = 0 ]; then
+            apply_orientation normal
+        else
+            apply_orientation "$ORIENT"
+        fi
+    elif [ "$IPC_SYNC" = done ] && { [ "$GATE" != 1 ] || [ "$TABLET_MODE" = 1 ]; }; then
+        apply_orientation "$ORIENT"
     fi
 done
